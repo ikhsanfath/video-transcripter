@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Transkrip Emosi</title>
+<style>
+:root{color-scheme:light;--bg:#eef1f6;--panel:#fff;--ink:#182033;--mute:#5b657a;--line:#cdd4e1;--accent:#2b4acb}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#111726;--panel:#1a2234;--ink:#e8ecf5;--mute:#9aa4ba;--line:#313c55;--accent:#8fa4ff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:820px;margin:auto;padding:24px 16px}
+h1{font:700 2rem/1.2 Georgia,serif;margin:0 0 4px}
+p{color:var(--mute);margin:0 0 16px}
+label{display:block;margin:10px 0 4px}
+input,textarea,button{font:inherit;color:inherit;border:1px solid var(--line);border-radius:6px;background:var(--panel);padding:8px 10px}
+input,textarea{width:100%}
+button{cursor:pointer}
+button.main{background:var(--accent);color:var(--bg);border-color:var(--accent);margin-top:14px}
+button:disabled{opacity:.5;cursor:default}
+video{width:100%;max-height:360px;margin-top:16px;background:#000}
+#strip{display:flex;height:28px;margin:12px 0;gap:1px}
+#strip button{border:0;border-radius:0;padding:0;min-width:2px}
+.row{display:grid;grid-template-columns:96px 1fr;gap:10px;padding:10px;background:var(--panel);border-left:6px solid;margin-bottom:6px}
+.row .t{font-variant-numeric:tabular-nums;padding:4px}
+.row input{margin-bottom:6px}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>Transkrip Emosi</h1>
+<p>Ubah video atau audio narator menjadi teks bertimestamp, lengkap dengan emosi dan tag suara.</p>
+<label for="key">Gemini API key (hanya disimpan di browser ini)</label>
+<input id="key" type="password" autocomplete="off">
+<label for="model">Model</label>
+<input id="model" value="gemini-3.8-flash">
+<label for="file">Video atau audio</label>
+<input id="file" type="file" accept="video/*,audio/*">
+<button class="main" id="go">Transkrip sekarang</button>
+<p id="status" role="status"></p>
+<video id="vid" controls playsinline hidden></video>
+<div id="out" hidden>
+  <div id="strip" aria-label="Peta emosi"></div>
+  <div class="bar">
+    <button data-x="txt">Unduh TXT</button>
+    <button data-x="srt">Unduh SRT</button>
+    <button data-x="eleven">Unduh naskah ElevenLabs</button>
+    <button data-x="json">Unduh JSON</button>
+  </div>
+  <div id="rows"></div>
+  <h2>Prompt video serupa</h2>
+  <button class="main" id="mk">Buat prompt video</button>
+  <p id="pstatus" role="status"></p>
+  <textarea id="prompt" rows="18" aria-label="Prompt video" hidden></textarea>
+  <div class="bar" id="pbar" hidden><button id="copy">Salin prompt</button><button id="dl">Unduh prompt</button></div>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const RATE=16000, CHUNK=300;
+const COLORS={netral:'#8b93a7',semangat:'#e8780c',bahagia:'#d9a400',sedih:'#3b6fd4',marah:'#d13438',takut:'#7a4fc2',tegang:'#b02a72',haru:'#1e93a8',serius:'#4a5568',tenang:'#2f9e62'};
+let segs=[], name='transkrip';
+try{$('key').value=localStorage.getItem('gkey')||''}catch(e){}
+
+const clock=(s,ms)=>{const t=Math.round(s*1000),p=(n,l=2)=>String(n).padStart(l,'0');
+  return `${p(Math.floor(t/3600000))}:${p(Math.floor(t/60000)%60)}:${p(Math.floor(t/1000)%60)}`+(ms?','+p(t%1000,3):'')};
+
+async function loadAudio(file){
+  const ctx=new AudioContext();
+  const buf=await ctx.decodeAudioData(await file.arrayBuffer());
+  ctx.close();
+  const off=new OfflineAudioContext(1,Math.ceil(buf.duration*RATE),RATE);
+  const src=off.createBufferSource();src.buffer=buf;src.connect(off.destination);src.start();
+  return (await off.startRendering()).getChannelData(0);
+}
+function wav(samples){
+  const v=new DataView(new ArrayBuffer(44+samples.length*2));
+  const str=(o,s)=>[...s].forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));
+  str(0,'RIFF');v.setUint32(4,36+samples.length*2,true);str(8,'WAVEfmt ');
+  v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+  v.setUint32(24,RATE,true);v.setUint32(28,RATE*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);
+  str(36,'data');v.setUint32(40,samples.length*2,true);
+  samples.forEach((s,i)=>v.setInt16(44+i*2,Math.max(-1,Math.min(1,s))*32767,true));
+  return new Blob([v],{type:'audio/wav'});
+}
+const b64=blob=>new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result.split(',')[1]);r.onerror=no;r.readAsDataURL(blob)});
+
+async function gemini(parts,generationConfig){
+  const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent($('model').value.trim())}:generateContent`,{
+    method:'POST',
+    headers:{'Content-Type':'application/json','x-goog-api-key':$('key').value.trim()},
+    body:JSON.stringify({contents:[{parts}],generationConfig})
+  });
+  const j=await res.json().catch(()=>({}));
+  if(!res.ok) throw new Error(`Gemini menolak (${res.status}): ${j.error?.message||'tanpa keterangan'}`);
+  const text=(j.candidates?.[0]?.content?.parts||[]).map(p=>p.text||'').join('');
+  if(!text) throw new Error('Gemini tidak mengembalikan teks. Coba lagi atau ganti model.');
+  return text;
+}
+async function ask(data,dur){
+  const prompt=`Transkrip audio berdurasi ${dur.toFixed(1)} detik ini kata demi kata dalam bahasa aslinya, jangan diterjemahkan.
+Pecah per kalimat atau jeda napas. start dan end dalam DETIK (angka desimal) dari awal audio.
+emosi: emosi suara narator, pilih satu: ${Object.keys(COLORS).join(', ')}.
+tag: perintah suara singkat berbahasa Inggris untuk ElevenLabs, misalnya "excited", "whispers", "slow, dramatic".
+catatan: cara membawakan (tempo, volume, penekanan, jeda) dalam bahasa Indonesia, maksimal 12 kata.
+Nilai emosi dari intonasi suara, bukan hanya arti kata. Jika tidak ada ucapan, kembalikan array kosong.`;
+  const S={type:'STRING'},N={type:'NUMBER'};
+  const text=await gemini([{inlineData:{mimeType:'audio/wav',data}},{text:prompt}],{responseMimeType:'application/json',responseSchema:{type:'ARRAY',items:{type:'OBJECT',
+    properties:{start:N,end:N,teks:S,emosi:S,tag:S,catatan:S},required:['start','end','teks','emosi','tag','catatan']}}});
+  return JSON.parse(text);
+}
+
+function render(){
+  $('rows').textContent='';$('strip').textContent='';
+  segs.forEach(s=>{
+    const color=COLORS[s.emosi]||COLORS.netral;
+    const seek=()=>{$('vid').currentTime=s.start;$('vid').play()};
+    const bar=document.createElement('button');
+    bar.style.cssText=`background:${color};flex:${Math.max(.1,s.end-s.start)}`;
+    bar.title=`${clock(s.start)} ${s.emosi}`;bar.setAttribute('aria-label',bar.title);bar.onclick=seek;
+    $('strip').append(bar);
+    const row=document.createElement('div');row.className='row';row.style.borderColor=color;
+    const t=document.createElement('button');t.className='t';t.textContent=`${clock(s.start)} ${s.emosi}`;t.onclick=seek;
+    const body=document.createElement('div');
+    for(const [k,el] of [['teks','textarea'],['tag','input'],['catatan','input']]){
+      const f=document.createElement(el);f.value=s[k];f.setAttribute('aria-label',k);
+      f.oninput=()=>s[k]=f.value;body.append(f);
+    }
+    row.append(t,body);$('rows').append(row);
+  });
+}
+
+const exporters={
+  txt:()=>segs.map(s=>`[${clock(s.start)} - ${clock(s.end)}] (${s.emosi}) [${s.tag}]\n${s.teks}\nCara baca: ${s.catatan}`).join('\n\n'),
+  srt:()=>segs.map((s,i)=>`${i+1}\n${clock(s.start,1)} --> ${clock(s.end,1)}\n${s.teks}\n`).join('\n'),
+  eleven:()=>segs.map(s=>`[${s.tag}] ${s.teks}`).join('\n'),
+  json:()=>JSON.stringify(segs,null,2)
+};
+document.querySelectorAll('[data-x]').forEach(b=>b.onclick=()=>{
+  const x=b.dataset.x, a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([exporters[x]()],{type:'text/plain'}));
+  a.download=`${name}-${x==='eleven'?'elevenlabs.txt':'transkrip.'+x}`;a.click();
+});
+
+async function frames(){
+  const v=document.createElement('video');v.muted=true;v.preload='auto';
+  const wait=ev=>new Promise((ok,no)=>{v.addEventListener(ev,ok,{once:true});v.onerror=()=>no(new Error('Video tidak bisa dibaca. Coba MP4 (H.264).'))});
+  const loaded=wait('loadeddata');v.src=$('vid').src;await loaded;
+  if(!v.videoWidth) throw new Error('File ini tidak punya gambar. Pilih file video.');
+  const dur=v.duration, n=Math.min(40,Math.max(8,Math.ceil(dur/3)));
+  const k=Math.min(1,512/Math.max(v.videoWidth,v.videoHeight));
+  const c=document.createElement('canvas');c.width=v.videoWidth*k;c.height=v.videoHeight*k;
+  const parts=[];
+  for(let i=0;i<n;i++){
+    const t=(i+.5)*dur/n, done=wait('seeked');v.currentTime=t;await done;
+    c.getContext('2d').drawImage(v,0,0,c.width,c.height);
+    parts.push({text:`Frame pada detik ${t.toFixed(1)}:`},{inlineData:{mimeType:'image/jpeg',data:c.toDataURL('image/jpeg',.7).split(',')[1]}});
+  }
+  return {parts,dur,w:v.videoWidth,h:v.videoHeight};
+}
+$('mk').onclick=async()=>{
+  $('mk').disabled=true;$('pstatus').textContent='Membaca gambar dan menyusun prompt...';
+  try{
+    const f=await frames();
+    const ask=`Di atas adalah cuplikan frame berurutan dari video referensi (durasi ${f.dur.toFixed(1)} detik, ${f.w}x${f.h}).
+Transkrip narator dengan waktu (detik) dan emosi:
+${JSON.stringify(segs.map(({start,end,teks,emosi,tag})=>({start,end,teks,emosi,tag})))}
+Susun paket prompt untuk membuat video BARU dengan gaya yang mirip. Tiru gaya, ritme, dan struktur, tetapi jangan menyalin logo, merek, watermark, atau wajah orang asli.
+Isi, dalam teks biasa:
+1. PROMPT GAYA GLOBAL (bahasa Inggris): rasio, gaya visual, palet warna, pencahayaan, kamera, tipografi subtitle.
+2. KARAKTER DAN LATAR (bahasa Inggris): deskripsi konsisten untuk dipakai di semua scene.
+3. SCENE: untuk tiap scene tulis rentang waktu, prompt gambar (Inggris), prompt gerakan video (Inggris), transisi dan efek suara.
+4. NASKAH VOICE OVER (Indonesia) dengan tag ElevenLabs, mengikuti alur emosi aslinya.
+Frame hanya cuplikan, jadi jangan mengklaim gerakan atau transisi yang tidak terlihat sebagai fakta.`;
+    $('prompt').value=await gemini([...f.parts,{text:ask}]);
+    $('prompt').hidden=$('pbar').hidden=false;$('pstatus').textContent='Selesai. Cek dan edit sebelum dipakai.';
+  }catch(e){$('pstatus').textContent=e.message}
+  $('mk').disabled=false;
+};
+$('copy').onclick=()=>navigator.clipboard.writeText($('prompt').value).then(()=>$('pstatus').textContent='Prompt tersalin.',()=>$('pstatus').textContent='Gagal menyalin. Salin manual dari kotak teks.');
+$('dl').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([$('prompt').value],{type:'text/plain'}));a.download=name+'-prompt-video.txt';a.click()};
+
+$('file').onchange=()=>{
+  $('prompt').hidden=$('pbar').hidden=true;$('pstatus').textContent='';
+  const f=$('file').files[0];if(!f)return;
+  name=f.name.replace(/\.[^.]+$/,'');segs=[];$('out').hidden=true;
+  $('vid').src=URL.createObjectURL(f);$('vid').hidden=false;
+};
+$('go').onclick=async()=>{
+  const f=$('file').files[0];
+  if(!$('key').value.trim()||!f){$('status').textContent='Isi API key dan pilih file dulu.';return}
+  try{localStorage.setItem('gkey',$('key').value.trim())}catch(e){}
+  $('go').disabled=true;segs=[];$('out').hidden=true;
+  try{
+    $('status').textContent='Mengambil audio dari file...';
+    let audio;
+    try{audio=await loadAudio(f)}catch(e){throw new Error('Audio tidak bisa dibaca. Ubah file ke MP4 (AAC), MP3, atau WAV.')}
+    const size=CHUNK*RATE, total=Math.ceil(audio.length/size);
+    for(let i=0;i<total;i++){
+      $('status').textContent=`Mentranskrip bagian ${i+1} dari ${total}...`;
+      const part=audio.subarray(i*size,(i+1)*size), offset=i*CHUNK, dur=part.length/RATE;
+      for(const s of await ask(await b64(wav(part)),dur)){
+        const start=Math.min(Math.max(0,s.start),dur);
+        segs.push({...s,start:offset+start,end:offset+Math.min(Math.max(start,s.end),dur)});
+      }
+      render();$('out').hidden=false;
+    }
+    $('status').textContent=segs.length?`Selesai, ${segs.length} baris. Teks dan tag bisa diedit sebelum diunduh.`:'Tidak ada ucapan yang terdeteksi.';
+  }catch(e){$('status').textContent=e.message}
+  $('go').disabled=false;
+};
+</script>
+</body>
+</html>
